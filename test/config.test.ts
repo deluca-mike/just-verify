@@ -86,6 +86,7 @@ evm_version = "paris"
   it('merges remappings from flags > remappings.txt > foundry.toml > auto-detected lib/', () => {
     const dir = createTempProject();
     mkdirSync(join(dir, 'lib', 'forge-std', 'src'), { recursive: true });
+    writeFileSync(join(dir, 'lib', 'forge-std', 'src', 'Test.sol'), 'contract Test {}\n');
     writeFileSync(join(dir, 'remappings.txt'), '@custom/=lib/custom/src/\n');
     writeFileSync(
       join(dir, 'foundry.toml'),
@@ -119,6 +120,12 @@ evm_version = "paris"
   it('auto-detects nested lib/ submodules and lifts dependency remappings.txt globally like Foundry', () => {
     const dir = createTempProject();
     mkdirSync(join(dir, 'lib', 'forge-std', 'src'), { recursive: true });
+    writeFileSync(join(dir, 'lib', 'forge-std', 'src', 'Test.sol'), 'contract Test {}\n');
+    mkdirSync(join(dir, 'lib', 'aave-v3-origin', 'src', 'core', 'contracts'), { recursive: true });
+    writeFileSync(
+      join(dir, 'lib', 'aave-v3-origin', 'src', 'core', 'contracts', 'IAToken.sol'),
+      'interface IAToken {}\n',
+    );
     mkdirSync(join(dir, 'lib', 'openzeppelin', 'contracts'), { recursive: true });
     mkdirSync(join(dir, 'lib', 'openzeppelin', 'lib', 'erc4626-tests'), { recursive: true });
     mkdirSync(join(dir, 'lib', 'openzeppelin', 'lib', 'forge-std', 'src'), { recursive: true });
@@ -136,6 +143,7 @@ evm_version = "paris"
     const mappings = resolved.remappings.map((r) => r.mapping);
     expect(mappings).toEqual([
       '@openzeppelin/contracts/=lib/openzeppelin/contracts/',
+      'aave-v3-origin/=lib/aave-v3-origin/',
       'erc4626-tests/=lib/openzeppelin/lib/erc4626-tests/',
       'forge-std/=lib/forge-std/src/',
       'openzeppelin/=lib/openzeppelin/',
@@ -175,10 +183,14 @@ evm_version = "paris"
         ...BASE_OPTIONS,
         solcVersion: '0.8.34',
         noAutoRemappings: true,
+        remappings: ['@pkg/=lib/pkg/protocol'],
       },
       hasOnChainCode: false,
     });
-    expect(noAuto.remappings.map((r) => r.mapping)).toEqual(['@toml/=lib/toml/']);
+    expect(noAuto.remappings.map((r) => r.mapping)).toEqual([
+      '@pkg/=lib/pkg/protocol/',
+      '@toml/=lib/toml/',
+    ]);
   });
 
   it('parses --libraries flag format and rejects malformed specs', () => {
@@ -189,6 +201,7 @@ evm_version = "paris"
       file: 'src/MathLib.sol',
       name: 'MathLib',
       address: '0x1111111111111111111111111111111111111111',
+      source: 'flag',
     });
     expect(() => parseLibraryFlag('MathLib:0x123')).toThrow(/Invalid --libraries/);
   });

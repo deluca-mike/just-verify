@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes, type Hex } from 'viem';
+import { bytesToHex, getAddress, hexToBytes, type Address, type Hex } from 'viem';
 import {
   findEmbeddedCborBlocks,
   parseCborAuxdataAt,
@@ -9,7 +9,9 @@ import type {
   ByteRange,
   DecodedCborMetadata,
   ImmutableReferences,
+  LinkReferences,
   MismatchDiagnostic,
+  UnlinkedLibraryInfo,
 } from './types.ts';
 
 export function normalizeHex(raw: string): Hex {
@@ -150,10 +152,34 @@ function alignEmbeddedCborBlocks(
   return { mask, embeddedCount, embeddedMismatches };
 }
 
+/**
+ * Solidity libraries prepend a self-address protection guard to their deployed bytecode:
+ *   `0x73` (PUSH20) + <20 bytes of 0x00 locally, replaced with deployed library address on-chain> + `0x30` (ADDRESS) + `0x14` (EQ)
+ * When `expectedAddress` is provided and `localCode` has this exact zeroed guard, substitutes
+ * `expectedAddress` into bytes 1..21 so we cryptographically verify the guard matches the library's own address.
+ */
+export function substituteLibrarySelfAddress(
+  localCode: Uint8Array,
+  expectedAddress?: Address,
+): Uint8Array {
+  if (!expectedAddress || localCode.length < 23) return localCode;
+  if (localCode[0] !== 0x73 || localCode[21] !== 0x30 || localCode[22] !== 0x14) {
+    return localCode;
+  }
+  for (let i = 1; i < 21; i++) {
+    if (localCode[i] !== 0) return localCode;
+  }
+  const patched = new Uint8Array(localCode);
+  const addrBytes = hexToBytes(expectedAddress);
+  patched.set(addrBytes, 1);
+  return patched;
+}
+
 export function compareRuntimeBytecode(
   localDeployedHex: Hex,
   onChainRuntimeHex: Hex,
   immutableReferences: ImmutableReferences,
+  expectedContractAddress?: Address,
 ): BytecodeCheckResult {
   const localBytes = hexToBytes(normalizeHex(localDeployedHex));
   const onChainBytes = hexToBytes(normalizeHex(onChainRuntimeHex));
@@ -163,7 +189,10 @@ export function compareRuntimeBytecode(
 
   const immutableMask = buildImmutableMask(immutableReferences);
 
-  const localCode = localSplit.codeWithoutCbor;
+  const localCode = substituteLibrarySelfAddress(
+    localSplit.codeWithoutCbor,
+    expectedContractAddress,
+  );
   const onChainCode = onChainSplit.codeWithoutCbor;
 
   const embedded = alignEmbeddedCborBlocks(localCode, onChainCode);
@@ -370,4 +399,107 @@ export function flattenLinkReferences(
     }
   }
   return result;
+}
+
+export interface ExtractedLibraryAddress {
+  file: string;
+  name: string;
+  address: Address;
+  consistentAcrossReferences: boolean;
+  occurrences: number;
+}
+
+/**
+ * Extracts deployed 20-byte library addresses from on-chain runtime bytecode (and creation
+ * `tx.input` for constructor-only libraries) using `solc`'s `linkReferences` byte offsets.
+ */
+export function extractLinkedLibraryAddresses(
+  creationLinkRefs: LinkReferences,
+  deployedLinkRefs: LinkReferences,
+  onChainRuntimeHex: Hex,
+  onChainTxInputHex?: Hex,
+): { extracted: ExtractedLibraryAddress[]; unresolved: UnlinkedLibraryInfo[] } {
+  const runtimeBytes = hexToBytes(normalizeHex(onChainRuntimeHex));
+  const txInputBytes = onChainTxInputHex
+    ? hexToBytes(normalizeHex(onChainTxInputHex))
+    : undefined;
+
+  const deployedList = flattenLinkReferences(deployedLinkRefs);
+  const creationList = flattenLinkReferences(creationLinkRefs);
+
+  const byKey = new Map<
+    string,
+    { file: string; name: string; deployedOffsets: ByteRange[]; creationOffsets: ByteRange[] }
+  >();
+
+  for (const item of deployedList) {
+    const key = `${item.file}:${item.name}`;
+    byKey.set(key, {
+      file: item.file,
+      name: item.name,
+      deployedOffsets: item.offsets,
+      creationOffsets: [],
+    });
+  }
+  for (const item of creationList) {
+    const key = `${item.file}:${item.name}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.creationOffsets.push(...item.offsets);
+    } else {
+      byKey.set(key, {
+        file: item.file,
+        name: item.name,
+        deployedOffsets: [],
+        creationOffsets: [...item.offsets],
+      });
+    }
+  }
+
+  const extracted: ExtractedLibraryAddress[] = [];
+  const unresolved: UnlinkedLibraryInfo[] = [];
+
+  for (const entry of byKey.values()) {
+    const extractedAddrs: Address[] = [];
+
+    for (const range of entry.deployedOffsets) {
+      if (range.length === 20 && range.start + 20 <= runtimeBytes.length) {
+        const addrHex = bytesToHex(runtimeBytes.subarray(range.start, range.start + 20));
+        extractedAddrs.push(getAddress(addrHex));
+      }
+    }
+
+    if (txInputBytes) {
+      for (const range of entry.creationOffsets) {
+        if (range.length === 20 && range.start + 20 <= txInputBytes.length) {
+          const addrHex = bytesToHex(txInputBytes.subarray(range.start, range.start + 20));
+          extractedAddrs.push(getAddress(addrHex));
+        }
+      }
+    }
+
+    if (extractedAddrs.length === 0) {
+      unresolved.push({
+        file: entry.file,
+        name: entry.name,
+        offsets: [...entry.deployedOffsets, ...entry.creationOffsets],
+      });
+      continue;
+    }
+
+    const firstAddr = extractedAddrs[0]!;
+    const consistent = extractedAddrs.every(
+      (a) => a.toLowerCase() === firstAddr.toLowerCase(),
+    );
+
+    extracted.push({
+      file: entry.file,
+      name: entry.name,
+      address: firstAddr,
+      consistentAcrossReferences: consistent,
+      occurrences: extractedAddrs.length,
+    });
+  }
+
+  return { extracted, unresolved };
 }

@@ -92,11 +92,8 @@ function compilerRows(result: VerificationResult): Array<[string, string, string
     rows.push(['remappings', `${c.remappings.length} active`, sources]);
   }
   if (c.libraries.length > 0) {
-    rows.push([
-      'linked libraries',
-      c.libraries.map((l) => `${l.name}=${l.address}`).join(', '),
-      'flag',
-    ]);
+    const libSources = Array.from(new Set(c.libraries.map((l) => l.source ?? 'flag'))).join(', ');
+    rows.push(['linked libraries', `${c.libraries.length} active`, libSources]);
   }
   return rows;
 }
@@ -186,8 +183,9 @@ export function formatMarkdownReport(result: VerificationResult): string {
 
   // CBOR metadata comparison when partial or mismatch
   if (
-    !result.runtime.metadataMatches ||
-    (result.creation.verified && !result.creation.metadataMatches)
+    result.unlinkedLibraries.length === 0 &&
+    (!result.runtime.metadataMatches ||
+      (result.creation.verified && !result.creation.metadataMatches))
   ) {
     lines.push('#### CBOR Metadata Comparison');
     if (result.verdict === 'PARTIAL_MATCH') {
@@ -222,6 +220,28 @@ export function formatMarkdownReport(result: VerificationResult): string {
       const a = result.constructorArgs.assertion;
       lines.push(
         `- **\`--constructor-args\` assertion:** ${a.matched ? '✅ Matched' : '❌ MISMATCH'}`,
+      );
+    }
+    lines.push('');
+  }
+
+  // Linked Libraries
+  if (result.linkedLibraries.length > 0) {
+    lines.push('#### Linked Libraries');
+    lines.push('| Library | Address | Source | Runtime Bytecode |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const lib of result.linkedLibraries) {
+      const status =
+        lib.matchType === 'full'
+          ? '✅ FULL MATCH'
+          : lib.matchType === 'partial'
+            ? '✅ PARTIAL MATCH (opcodes verified)'
+            : lib.matchType === 'unavailable'
+              ? '⚠️ NOT VERIFIED'
+              : '❌ MISMATCH';
+      const warn = lib.consistentAcrossReferences ? '' : ' ⚠️ (inconsistent offsets)';
+      lines.push(
+        `| \`${lib.file}:${lib.name}\` | \`${lib.address}\` | ${lib.source} | ${status}${warn} |`,
       );
     }
     lines.push('');
@@ -358,8 +378,9 @@ export function formatTerminalReport(
   lines.push('');
 
   if (
-    !result.runtime.metadataMatches ||
-    (result.creation.verified && !result.creation.metadataMatches)
+    result.unlinkedLibraries.length === 0 &&
+    (!result.runtime.metadataMatches ||
+      (result.creation.verified && !result.creation.metadataMatches))
   ) {
     lines.push(c('bold', 'CBOR Metadata'));
     if (result.verdict === 'PARTIAL_MATCH') {
@@ -394,6 +415,24 @@ export function formatTerminalReport(
       const a = result.constructorArgs.assertion;
       lines.push(
         `  Assertion (--constructor-args): ${a.matched ? c('green', 'MATCHED') : c('red', 'MISMATCH')}`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (result.linkedLibraries.length > 0) {
+    lines.push(c('bold', 'Linked Libraries'));
+    for (const lib of result.linkedLibraries) {
+      const status =
+        lib.matchType === 'full'
+          ? c('green', 'FULL MATCH')
+          : lib.matchType === 'partial'
+            ? c('green', 'PARTIAL MATCH')
+            : lib.matchType === 'unavailable'
+              ? c('yellow', 'NOT VERIFIED')
+              : c('red', 'MISMATCH');
+      lines.push(
+        `  ${lib.file}:${lib.name} -> ${lib.address} ${c('dim', `[${lib.source}]`)} ${status}`,
       );
     }
     lines.push('');

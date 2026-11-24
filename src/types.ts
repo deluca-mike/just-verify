@@ -44,6 +44,18 @@ export interface LibraryLink {
   file: string;
   name: string;
   address: Address;
+  source?: SettingSource;
+}
+
+export interface VerifiedLinkedLibrary {
+  file: string;
+  name: string;
+  address: Address;
+  source: SettingSource;
+  verified: boolean;
+  matchType: 'full' | 'partial' | 'mismatch' | 'unavailable';
+  consistentAcrossReferences: boolean;
+  reason?: string;
 }
 
 export interface RemappingEntry {
@@ -168,6 +180,12 @@ export interface UnlinkedLibraryInfo {
   offsets: ByteRange[];
 }
 
+export interface CompiledLibraryArtifact {
+  deployedBytecode: Hex;
+  immutableReferences: ImmutableReferences;
+  deployedLinkReferences: LinkReferences;
+}
+
 export interface CompiledContractOutput {
   sourcePath: string;
   contractName: string;
@@ -177,6 +195,7 @@ export interface CompiledContractOutput {
   immutableReferences: ImmutableReferences;
   creationLinkReferences: LinkReferences;
   deployedLinkReferences: LinkReferences;
+  allContracts?: Record<string, Record<string, CompiledLibraryArtifact>>;
   metadataRaw?: string;
   asts: Record<string, unknown>;
   solcBinaryPath: string;
@@ -222,6 +241,7 @@ export interface VerificationResult {
   runtime: BytecodeCheckResult;
   constructorArgs: ConstructorArgsResult;
   immutables: ExtractedImmutable[];
+  linkedLibraries: VerifiedLinkedLibrary[];
   unlinkedLibraries: UnlinkedLibraryInfo[];
   compiler: ResolvedCompilerSettings;
   git: GitProvenance;

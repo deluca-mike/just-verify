@@ -123,6 +123,18 @@ function isDirectory(p: string): boolean {
   }
 }
 
+function hasDirectSolFiles(dir: string): boolean {
+  try {
+    const entries = readdirSync(dir);
+    for (const entry of entries) {
+      if (entry.endsWith('.sol')) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 function hasSolFiles(dir: string): boolean {
   try {
     const entries = readdirSync(dir);
@@ -214,8 +226,11 @@ export function autoDetectRemappings(cwd: string, libDirs: string[]): string[] {
         }
       }
 
-      // 2. Map `<entry>/` itself: src/ > contracts/ (if no remappings.txt) > root
-      if (isDirectory(join(depAbs, 'src')) && hasSolFiles(join(depAbs, 'src'))) {
+      // 2. Map `<entry>/` itself:
+      // Only map to `src/` when `src/` directly contains `.sol` files (matching Foundry — e.g.
+      // `aave-v3-origin/src` only contains `core/` and `periphery/`, so it maps to `lib/aave-v3-origin/`).
+      // Similarly, if `remappings.txt` already defines subpaths, map `<entry>/` to root unless `src/` has direct `.sol` files and no `src/`-scoped remapping.
+      if (isDirectory(join(depAbs, 'src')) && hasDirectSolFiles(join(depAbs, 'src'))) {
         pushUnique(`${entry}/=${depRel}/src/`);
       } else if (
         !hasDepRemappings &&
@@ -223,8 +238,6 @@ export function autoDetectRemappings(cwd: string, libDirs: string[]): string[] {
         hasSolFiles(join(depAbs, 'contracts'))
       ) {
         pushUnique(`${entry}/=${depRel}/contracts/`);
-      } else if (isDirectory(join(depAbs, 'src'))) {
-        pushUnique(`${entry}/=${depRel}/src/`);
       } else {
         pushUnique(`${entry}/=${depRel}/`);
       }
@@ -276,6 +289,7 @@ export function parseLibraryFlag(spec: string): LibraryLink {
     file,
     name,
     address: getAddress(addrRaw),
+    source: 'flag',
   };
 }
 
@@ -464,9 +478,15 @@ export function resolveCompilerSettings(
     const eqIdx = mapping.indexOf('=');
     if (eqIdx === -1) return;
     const prefix = mapping.slice(0, eqIdx).trim();
+    let target = mapping.slice(eqIdx + 1).trim();
     if (!prefix || seenPrefixes.has(prefix)) return;
+    // Match Foundry's remapping normalization: if prefix ends with `/`, ensure target also ends with `/`
+    // (fixes e.g. `@layerzerolabs/lz-evm-protocol-v2/=lib/.../protocol` -> `.../protocol/`).
+    if (prefix.endsWith('/') && target.length > 0 && !target.endsWith('/')) {
+      target = `${target}/`;
+    }
     seenPrefixes.add(prefix);
-    remappings.push({ mapping: mapping.trim(), source });
+    remappings.push({ mapping: `${prefix}=${target}`, source });
   };
 
   for (const r of options.remappings ?? []) {

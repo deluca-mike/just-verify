@@ -312,11 +312,11 @@ function parseRemapping(raw: string): ParsedRemapping | undefined {
   return { context: '', prefix: lhs, target };
 }
 
-function applyRemappings(
+function findMatchingRemapping(
   importPath: string,
   fromSourcePath: string,
   remappings: ParsedRemapping[],
-): string {
+): ParsedRemapping | undefined {
   // Longest matching context, then longest matching prefix (Solidity/Foundry spec)
   let best: ParsedRemapping | undefined;
   for (const r of remappings) {
@@ -330,23 +330,28 @@ function applyRemappings(
       best = r;
     }
   }
-  if (!best) return importPath;
-  return `${best.target}${importPath.slice(best.prefix.length)}`;
+  return best;
 }
 
 /**
  * Transitively collects all Solidity source files imported by `entrySourcePath`.
  * Keys in the returned map are normalized POSIX paths relative to `cwd`, matching Foundry's Standard JSON layout.
+ * Also returns the (possibly adjusted) remapping list so `solc` uses the exact same mappings if an
+ * auto-detected `/src/` remapping collided with an import like `pkg/src/Foo.sol`.
  */
 export function collectSoliditySources(
   cwd: string,
   entrySourcePath: string,
   remappingStrings: string[],
-): Record<string, { content: string }> {
+): { sources: Record<string, { content: string }>; remappings: string[] } {
   const parsedRemappings = remappingStrings
-    .map(parseRemapping)
-    .filter((r): r is ParsedRemapping => r !== undefined);
+    .map((raw, index) => ({ parsed: parseRemapping(raw), raw, index }))
+    .filter(
+      (r): r is { parsed: ParsedRemapping; raw: string; index: number } =>
+        r.parsed !== undefined,
+    );
 
+  const effectiveStrings = [...remappingStrings];
   const sources: Record<string, { content: string }> = {};
   const queue: string[] = [posix.normalize(entrySourcePath)];
 
@@ -368,13 +373,40 @@ export function collectSoliditySources(
     for (const rawImport of imports) {
       let resolvedKey: string;
       if (rawImport.startsWith('./') || rawImport.startsWith('../')) {
-        const joined = posix.normalize(posix.join(posix.dirname(currentKey), rawImport));
-        // Still allow context remappings if any target normalized paths, otherwise direct relative path
-        resolvedKey = joined;
+        resolvedKey = posix.normalize(posix.join(posix.dirname(currentKey), rawImport));
       } else {
-        const remapped = applyRemappings(rawImport, currentKey, parsedRemappings);
+        const matched = findMatchingRemapping(
+          rawImport,
+          currentKey,
+          parsedRemappings.map((p) => p.parsed),
+        );
+        const remapped = matched
+          ? `${matched.target}${rawImport.slice(matched.prefix.length)}`
+          : rawImport;
         resolvedKey = posix.normalize(remapped);
-        // Fallback: if not found directly, check node_modules/<rawImport>
+
+        // If a remapping ending in `/src/` or `/contracts/` produced a doubled segment
+        // (e.g. `lib/foo/src/src/Bar.sol`) and stripping the trailing subdir resolves to a real file,
+        // adjust the remapping target to the package root so both file collection and `solc` agree.
+        if (!existsSync(resolve(cwd, resolvedKey)) && matched) {
+          const suffixMatch = matched.target.match(/^(.*\/)(src|contracts)\/$/);
+          const rest = rawImport.slice(matched.prefix.length);
+          if (suffixMatch && rest.startsWith(`${suffixMatch[2]}/`)) {
+            const rootTarget = suffixMatch[1]!;
+            const rootCandidate = posix.normalize(`${rootTarget}${rest}`);
+            if (existsSync(resolve(cwd, rootCandidate))) {
+              matched.target = rootTarget;
+              const entry = parsedRemappings.find((p) => p.parsed === matched);
+              if (entry) {
+                const ctx = matched.context ? `${matched.context}:` : '';
+                effectiveStrings[entry.index] = `${ctx}${matched.prefix}=${rootTarget}`;
+              }
+              resolvedKey = rootCandidate;
+            }
+          }
+        }
+
+        // Fallback: if still not found directly, check node_modules/<rawImport>
         if (!existsSync(resolve(cwd, resolvedKey))) {
           const nmCandidate = posix.normalize(`node_modules/${rawImport}`);
           if (existsSync(resolve(cwd, nmCandidate))) {
@@ -395,5 +427,5 @@ export function collectSoliditySources(
     }
   }
 
-  return sources;
+  return { sources, remappings: effectiveStrings };
 }

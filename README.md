@@ -12,8 +12,9 @@ Designed for strict address-registry workflows where verification reports are pa
 - **On-chain CBOR metadata auto-detection**: Decodes `solc` version, `cbor_metadata`, and `bytecode_hash` (`ipfs` / `bzzr1` / `none`) directly from on-chain runtime bytecode, relying as little as possible on local config files.
 - **Full & Partial match verification**:
   - Verifies **creation bytecode** against `tx.input` and slices/decodes trailing constructor arguments via the compiled ABI.
-  - Verifies **runtime bytecode** against `eth_getCode`, masking `immutableReferences` and extracting named immutable values via AST + ABI decoding.
-  - Gracefully falls back to **runtime-only verification** if deployed via a factory/`CREATE2` or outside the search range, explicitly reporting what could not be verified.
+  - Verifies **runtime bytecode** against `eth_getCode`, masking `immutableReferences` and extracting named immutable values via AST + ABI decoding (also handles Solidity library `PUSH20` self-address guards).
+  - **Auto-detects & verifies linked libraries**: Extracts deployed 20-byte library addresses from on-chain bytecode via `solc`'s `linkReferences`, recompiles with those libraries linked, and verifies each linked library's own deployed bytecode on-chain in parallel (failing if any linked library is missing or mismatched).
+  - Gracefully falls back to **runtime-only verification** if deployed via a custom factory or pruned node, explicitly reporting what could not be verified.
 - **PR-ready audit reports**: Pretty terminal output, `--markdown` (clean GitHub PR approval comment with git commit/dirty status and compiler provenance table), and `--json`. **Never prints the RPC URL.**
 
 ## Requirements

@@ -4,6 +4,7 @@ import { getAddress, isAddress } from 'viem';
 import {
   compareCreationBytecode,
   compareRuntimeBytecode,
+  extractLinkedLibraryAddresses,
   flattenLinkReferences,
   hasUnlinkedLibraryPlaceholders,
 } from './bytecode.ts';
@@ -27,6 +28,7 @@ import type {
   UnlinkedLibraryInfo,
   VerificationResult,
   VerificationVerdict,
+  VerifiedLinkedLibrary,
   VerifyOptions,
 } from './types.ts';
 
@@ -94,7 +96,7 @@ export async function verifyContract(
     foundryConfig: foundry,
   });
 
-  const [compiled, deployment] = await Promise.all([
+  let [compiled, deployment] = await Promise.all([
     compilerFn({
       cwd,
       sourcePath: contractTarget.sourcePath,
@@ -113,19 +115,65 @@ export async function verifyContract(
 
   const git = getGitProvenance(cwd, contractTarget.sourcePath);
 
-  const unlinkedLibraries = dedupeUnlinkedLibraries(
+  const warnings: string[] = [];
+  const verifiedItems: string[] = [];
+  const unverifiedItems: string[] = [];
+
+  // Auto-detect unlinked library addresses from on-chain bytecode (and tx.input for constructor-only
+  // libraries), then recompile once with the discovered library addresses linked.
+  const consistencyByLibKey = new Map<string, boolean>();
+  for (const lib of compiler.libraries) {
+    consistencyByLibKey.set(`${lib.file}:${lib.name}`, true);
+  }
+
+  let unlinkedLibraries = dedupeUnlinkedLibraries(
     flattenLinkReferences(compiled.creationLinkReferences),
     flattenLinkReferences(compiled.deployedLinkReferences),
   );
+
+  if (unlinkedLibraries.length > 0) {
+    const autoExtract = extractLinkedLibraryAddresses(
+      compiled.creationLinkReferences,
+      compiled.deployedLinkReferences,
+      onChainRuntimeHex,
+      deployment.found ? deployment.txInput : undefined,
+    );
+
+    if (autoExtract.extracted.length > 0 && autoExtract.unresolved.length === 0) {
+      for (const lib of autoExtract.extracted) {
+        compiler.libraries.push({
+          file: lib.file,
+          name: lib.name,
+          address: lib.address,
+          source: 'auto-detected',
+        });
+        consistencyByLibKey.set(`${lib.file}:${lib.name}`, lib.consistentAcrossReferences);
+        if (!lib.consistentAcrossReferences) {
+          warnings.push(
+            `Auto-detected library ${lib.file}:${lib.name} had differing addresses across its ${lib.occurrences} on-chain bytecode occurrences.`,
+          );
+        }
+      }
+
+      // Recompile with all auto-detected libraries linked so creation, runtime, and CBOR metadata match
+      compiled = await compilerFn({
+        cwd,
+        sourcePath: contractTarget.sourcePath,
+        contractName: contractTarget.contractName,
+        settings: compiler,
+      });
+
+      unlinkedLibraries = dedupeUnlinkedLibraries(
+        flattenLinkReferences(compiled.creationLinkReferences),
+        flattenLinkReferences(compiled.deployedLinkReferences),
+      );
+    }
+  }
 
   const hasPlaceholders =
     unlinkedLibraries.length > 0 ||
     hasUnlinkedLibraryPlaceholders(compiled.creationBytecode) ||
     hasUnlinkedLibraryPlaceholders(compiled.deployedBytecode);
-
-  const warnings: string[] = [];
-  const verifiedItems: string[] = [];
-  const unverifiedItems: string[] = [];
 
   if (hasPlaceholders) {
     const libSuggestions = unlinkedLibraries
@@ -133,7 +181,7 @@ export async function verifyContract(
       .join(' ');
     const reason =
       unlinkedLibraries.length > 0
-        ? `Contract requires linked libraries: ${unlinkedLibraries.map((l) => `${l.file}:${l.name}`).join(', ')}. Re-run with ${libSuggestions}`
+        ? `Contract requires linked libraries that could not be auto-detected from on-chain bytecode: ${unlinkedLibraries.map((l) => `${l.file}:${l.name}`).join(', ')}. Re-run with ${libSuggestions}`
         : 'Compiled bytecode contains unlinked library placeholders. Re-run with --libraries <path/to/File.sol:LibraryName:0xAddress>.';
 
     warnings.push(reason);
@@ -165,6 +213,7 @@ export async function verifyContract(
       runtime: unavailableCheck,
       constructorArgs: { available: false },
       immutables: [],
+      linkedLibraries: [],
       unlinkedLibraries,
       compiler,
       git,
@@ -175,11 +224,82 @@ export async function verifyContract(
     };
   }
 
-  // Compare runtime bytecode
+  // Compare runtime bytecode (also handles standalone Solidity library PUSH20 self-address guard)
   const runtime = compareRuntimeBytecode(
     compiled.deployedBytecode,
     onChainRuntimeHex,
     compiled.immutableReferences,
+    address,
+  );
+
+  // Verify every linked library's deployed runtime bytecode on-chain in parallel so a malicious
+  // or mismatched linked library can never silently pass verification!
+  const linkedLibraries: VerifiedLinkedLibrary[] = await Promise.all(
+    compiler.libraries.map(async (lib): Promise<VerifiedLinkedLibrary> => {
+      const source = lib.source ?? 'flag';
+      const consistent = consistencyByLibKey.get(`${lib.file}:${lib.name}`) ?? true;
+      const artifact = compiled.allContracts?.[lib.file]?.[lib.name];
+
+      const libOnChainCode = await client.getCode(lib.address, latestBlock);
+      if (isEmptyCode(libOnChainCode)) {
+        return {
+          file: lib.file,
+          name: lib.name,
+          address: lib.address,
+          source,
+          verified: false,
+          matchType: 'mismatch',
+          consistentAcrossReferences: consistent,
+          reason: `No deployed bytecode found on-chain at linked library address ${lib.address}.`,
+        };
+      }
+
+      if (!artifact) {
+        return {
+          file: lib.file,
+          name: lib.name,
+          address: lib.address,
+          source,
+          verified: false,
+          matchType: 'unavailable',
+          consistentAcrossReferences: consistent,
+          reason: `Compiled artifact for ${lib.file}:${lib.name} was not in solc output.`,
+        };
+      }
+
+      if (hasUnlinkedLibraryPlaceholders(artifact.deployedBytecode)) {
+        return {
+          file: lib.file,
+          name: lib.name,
+          address: lib.address,
+          source,
+          verified: false,
+          matchType: 'unavailable',
+          consistentAcrossReferences: consistent,
+          reason: `Linked library ${lib.file}:${lib.name} itself contains unlinked library references.`,
+        };
+      }
+
+      const libCheck = compareRuntimeBytecode(
+        artifact.deployedBytecode,
+        libOnChainCode,
+        artifact.immutableReferences,
+        lib.address,
+      );
+
+      return {
+        file: lib.file,
+        name: lib.name,
+        address: lib.address,
+        source,
+        verified: libCheck.verified,
+        matchType: libCheck.matchType,
+        consistentAcrossReferences: consistent,
+        reason: libCheck.verified
+          ? undefined
+          : `On-chain runtime bytecode at ${lib.address} did NOT match local ${lib.file}:${lib.name}.`,
+      };
+    }),
   );
 
   let immutables: ExtractedImmutable[] = [];
@@ -356,6 +476,28 @@ export async function verifyContract(
     }
   }
 
+  if (linkedLibraries.length > 0) {
+    const verifiedLibs = linkedLibraries.filter((l) => l.verified);
+    const failedLibs = linkedLibraries.filter((l) => !l.verified);
+    if (verifiedLibs.length > 0) {
+      const fullCount = verifiedLibs.filter((l) => l.matchType === 'full').length;
+      const detail =
+        fullCount === verifiedLibs.length
+          ? 'all FULL MATCH'
+          : `${fullCount} full, ${verifiedLibs.length - fullCount} partial`;
+      verifiedItems.push(
+        `Linked libraries runtime bytecode verified (${verifiedLibs.length}/${linkedLibraries.length}, ${detail})`,
+      );
+    }
+    for (const lib of failedLibs) {
+      const msg =
+        lib.reason ??
+        `Linked library ${lib.file}:${lib.name} at ${lib.address} could not be verified (${lib.matchType}).`;
+      unverifiedItems.push(msg);
+      warnings.push(msg);
+    }
+  }
+
   if (git.isGitRepo && git.dirty) {
     const targetMsg = git.targetFileDirty ? ' — including target contract file!' : '';
     warnings.push(
@@ -372,10 +514,20 @@ export async function verifyContract(
 
   // Compute pass/fail
   let passed = verdict !== 'MISMATCH';
+  const mismatchedLibs = linkedLibraries.filter((l) => l.matchType === 'mismatch');
+  if (mismatchedLibs.length > 0) {
+    passed = false;
+  }
   if (strict && verdict !== 'FULL_MATCH') {
     passed = false;
     warnings.push(
       `--strict mode requires FULL_MATCH (both creation and runtime bytecode + exact CBOR metadata), but got ${verdict}.`,
+    );
+  }
+  if (strict && linkedLibraries.some((l) => l.matchType !== 'full')) {
+    passed = false;
+    warnings.push(
+      '--strict mode requires all linked libraries to achieve FULL_MATCH.',
     );
   }
   if (constructorArgs.assertion && !constructorArgs.assertion.matched) {
@@ -398,6 +550,7 @@ export async function verifyContract(
     runtime,
     constructorArgs,
     immutables,
+    linkedLibraries,
     unlinkedLibraries,
     compiler,
     git,

@@ -56,6 +56,7 @@ const SAMPLE_RESULT: VerificationResult = {
       consistentAcrossReferences: true,
     },
   ],
+  linkedLibraries: [],
   unlinkedLibraries: [],
   compiler: {
     solcVersion: { value: '0.8.28', source: 'on-chain CBOR' },

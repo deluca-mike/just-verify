@@ -11,6 +11,7 @@ import {
   type Hex,
 } from 'viem';
 import { resolveCompilerSettings } from '../src/config.ts';
+import { substituteLibrarySelfAddress } from '../src/bytecode.ts';
 import { compileContract } from '../src/solc.ts';
 import type { RpcClient } from '../src/rpc.ts';
 import { verifyContract } from '../src/verifier.ts';
@@ -368,7 +369,7 @@ describe('end-to-end real solc verification', () => {
   );
 
   it(
-    'reports unlinked libraries cleanly and succeeds when --libraries is supplied',
+    'auto-detects linked libraries from on-chain bytecode and verifies their deployed bytecode',
     async () => {
       const address = getContractAddress({ from: DEPLOYER, nonce: 2n });
       const linkedSettings = resolveCompilerSettings({
@@ -390,29 +391,67 @@ describe('end-to-end real solc verification', () => {
         settings: linkedSettings,
       });
 
-      const rpc = makeMockRpc({
-        address,
-        nonce: 2n,
-        runtimeCode: compiled.deployedBytecode,
-        txInput: compiled.creationBytecode,
-      });
+      const libCompiled = compiled.allContracts!['src/ExternalMath.sol']!['ExternalMath']!;
+      // Simulate real on-chain Solidity library deployment (PUSH20 self-address guard at bytes 1..21)
+      const libOnChainRuntime = bytesToHex(
+        substituteLibrarySelfAddress(hexToBytes(libCompiled.deployedBytecode), LIB_ADDRESS),
+      );
 
-      // Without --libraries -> clean MISMATCH pointing to exact --libraries flag
-      const unlinkedRes = await verifyContract(
+      const makeRpcWithLib = (libCode: Hex): RpcClient => {
+        const baseRpc = makeMockRpc({
+          address,
+          nonce: 2n,
+          runtimeCode: compiled.deployedBytecode,
+          txInput: compiled.creationBytecode,
+        });
+        return {
+          ...baseRpc,
+          async getCode(addr, bn) {
+            if (addr.toLowerCase() === LIB_ADDRESS.toLowerCase()) {
+              return libCode;
+            }
+            return baseRpc.getCode(addr, bn);
+          },
+        };
+      };
+
+      // 1. Without --libraries, auto-detects ExternalMath at LIB_ADDRESS and verifies both!
+      const autoRes = await verifyContract(
         {
           address,
           contract: 'src/ExternalMath.sol:UsesLibrary',
           rpcUrl: 'https://unused-mock-rpc.local',
           cwd: tempDir,
         },
-        { rpcClient: rpc },
+        { rpcClient: makeRpcWithLib(libOnChainRuntime) },
       );
-      expect(unlinkedRes.passed).toBe(false);
-      expect(unlinkedRes.unlinkedLibraries).toHaveLength(1);
-      expect(unlinkedRes.warnings[0]).toContain('--libraries src/ExternalMath.sol:ExternalMath:');
+      expect(autoRes.verdict).toBe('FULL_MATCH');
+      expect(autoRes.passed).toBe(true);
+      expect(autoRes.linkedLibraries).toHaveLength(1);
+      expect(autoRes.linkedLibraries[0]).toMatchObject({
+        file: 'src/ExternalMath.sol',
+        name: 'ExternalMath',
+        address: LIB_ADDRESS,
+        source: 'auto-detected',
+        verified: true,
+        matchType: 'full',
+      });
 
-      // With --libraries -> FULL_MATCH
-      const linkedRes = await verifyContract(
+      // 2. If the linked library on-chain has backdoored/mismatched bytecode, verification MUST fail!
+      const backdooredRes = await verifyContract(
+        {
+          address,
+          contract: 'src/ExternalMath.sol:UsesLibrary',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+        },
+        { rpcClient: makeRpcWithLib('0x60006000fd') },
+      );
+      expect(backdooredRes.passed).toBe(false);
+      expect(backdooredRes.linkedLibraries[0]?.matchType).toBe('mismatch');
+
+      // 3. Explicit --libraries flag also works and records source: 'flag'
+      const explicitRes = await verifyContract(
         {
           address,
           contract: 'src/ExternalMath.sol:UsesLibrary',
@@ -420,10 +459,11 @@ describe('end-to-end real solc verification', () => {
           cwd: tempDir,
           libraries: [`src/ExternalMath.sol:ExternalMath:${LIB_ADDRESS}`],
         },
-        { rpcClient: rpc },
+        { rpcClient: makeRpcWithLib(libOnChainRuntime) },
       );
-      expect(linkedRes.verdict).toBe('FULL_MATCH');
-      expect(linkedRes.passed).toBe(true);
+      expect(explicitRes.verdict).toBe('FULL_MATCH');
+      expect(explicitRes.passed).toBe(true);
+      expect(explicitRes.linkedLibraries[0]?.source).toBe('flag');
     },
     60_000,
   );

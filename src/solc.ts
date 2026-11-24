@@ -8,6 +8,7 @@ import { normalizeHex } from './bytecode.ts';
 import { collectSoliditySources } from './contract.ts';
 import type {
   CompiledContractOutput,
+  CompiledLibraryArtifact,
   ImmutableReferences,
   LinkReferences,
   ResolvedCompilerSettings,
@@ -180,8 +181,12 @@ export async function compileContract(
   params: CompileContractParams,
 ): Promise<CompiledContractOutput> {
   const { cwd, sourcePath, contractName, settings } = params;
-  const remappingStrings = settings.remappings.map((r) => r.mapping);
-  const sources = collectSoliditySources(cwd, sourcePath, remappingStrings);
+  const initialRemappings = settings.remappings.map((r) => r.mapping);
+  const { sources, remappings: remappingStrings } = collectSoliditySources(
+    cwd,
+    sourcePath,
+    initialRemappings,
+  );
 
   const solcBinaryPath = await ensureSolcBinary(settings.solcVersion.value);
 
@@ -325,6 +330,24 @@ export async function compileContract(
     if (data.ast) asts[file] = data.ast;
   }
 
+  const allContracts: Record<string, Record<string, CompiledLibraryArtifact>> = {};
+  for (const [file, contractsInFile] of Object.entries(parsed.contracts ?? {})) {
+    const fileMap: Record<string, CompiledLibraryArtifact> = {};
+    for (const [name, cOut] of Object.entries(contractsInFile)) {
+      const depObj = cOut.evm?.deployedBytecode?.object;
+      if (depObj) {
+        fileMap[name] = {
+          deployedBytecode: normalizeHex(depObj) as Hex,
+          immutableReferences: cOut.evm?.deployedBytecode?.immutableReferences ?? {},
+          deployedLinkReferences: cOut.evm?.deployedBytecode?.linkReferences ?? {},
+        };
+      }
+    }
+    if (Object.keys(fileMap).length > 0) {
+      allContracts[file] = fileMap;
+    }
+  }
+
   return {
     sourcePath,
     contractName,
@@ -334,6 +357,7 @@ export async function compileContract(
     immutableReferences: contractOutput.evm?.deployedBytecode?.immutableReferences ?? {},
     creationLinkReferences: contractOutput.evm?.bytecode?.linkReferences ?? {},
     deployedLinkReferences: contractOutput.evm?.deployedBytecode?.linkReferences ?? {},
+    allContracts,
     metadataRaw: contractOutput.metadata,
     asts,
     solcBinaryPath,
