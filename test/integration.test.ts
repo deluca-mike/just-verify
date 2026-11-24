@@ -13,6 +13,8 @@ const SOLC_VERSION = '0.8.28';
 const DEPLOYER = '0x1111111111111111111111111111111111111111' as Address;
 const ADMIN = '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B' as Address;
 const LIB_ADDRESS = '0x9999999999999999999999999999999999999999' as Address;
+const INNER_LIB_ADDRESS = '0x8888888888888888888888888888888888888888' as Address;
+const OUTER_LIB_ADDRESS = '0x7777777777777777777777777777777777777777' as Address;
 const CAP = 1_000_000n;
 const DEPLOY_TX_HASH = `0x${'ef'.repeat(32)}` as Hex;
 
@@ -179,6 +181,57 @@ library ExternalMath {
 contract UsesLibrary {
     function compute(uint256 a, uint256 b) external pure returns (uint256) {
         return ExternalMath.add(a, b);
+    }
+}
+`
+    );
+
+    writeFileSync(
+        join(tempDir, 'src', 'NestedFactories.sol'),
+        `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract LeafContract {
+    uint256 public value;
+    constructor(uint256 v) {
+        value = v;
+    }
+}
+
+contract MidFactory {
+    function deployLeaf(uint256 v) external returns (address) {
+        return address(new LeafContract(v));
+    }
+}
+
+contract GrandFactory {
+    function deployMid() external returns (address) {
+        return address(new MidFactory());
+    }
+}
+`
+    );
+
+    writeFileSync(
+        join(tempDir, 'src', 'NestedLibraries.sol'),
+        `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library InnerLib {
+    function mul(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+}
+
+library OuterLib {
+    function mulPlusOne(uint256 a, uint256 b) external pure returns (uint256) {
+        return InnerLib.mul(a, b) + 1;
+    }
+}
+
+contract UsesNestedLib {
+    function run(uint256 a, uint256 b) external pure returns (uint256) {
+        return OuterLib.mulPlusOne(a, b);
     }
 }
 `
@@ -435,5 +488,156 @@ describe('end-to-end real solc verification', () => {
         expect(explicitRes.verdict).toBe('FULL_MATCH');
         expect(explicitRes.passed).toBe(true);
         expect(explicitRes.linkedLibraries[0]?.source).toBe('flag');
+    }, 60_000);
+
+    it('verifies multi-level nested factories (GrandFactory -> MidFactory -> LeafContract) for both FULL and PARTIAL matches', async () => {
+        const address = getContractAddress({ from: DEPLOYER, nonce: 3n });
+        const settings = resolveCompilerSettings({
+            cwd: tempDir,
+            options: {
+                address,
+                contract: 'src/NestedFactories.sol:GrandFactory',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                solcVersion: SOLC_VERSION,
+                optimizer: true,
+                optimizerRuns: 200,
+            },
+            hasOnChainCode: false,
+        });
+
+        const compiled = await compileContract({
+            cwd: tempDir,
+            sourcePath: 'src/NestedFactories.sol',
+            contractName: 'GrandFactory',
+            settings,
+        });
+
+        const rpc = makeMockRpc({
+            address,
+            nonce: 3n,
+            runtimeCode: compiled.deployedBytecode,
+            txInput: compiled.creationBytecode,
+        });
+
+        const fullRes = await verifyContract(
+            {
+                address,
+                contract: 'src/NestedFactories.sol:GrandFactory',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                cwd: tempDir,
+                optimizer: true,
+                optimizerRuns: 200,
+            },
+            { rpcClient: rpc }
+        );
+        expect(fullRes.verdict).toBe('FULL_MATCH');
+        expect(fullRes.passed).toBe(true);
+        // MidFactory CBOR + LeafContract CBOR both embedded inside GrandFactory
+        expect(fullRes.runtime.embeddedCborCount).toBe(2);
+        expect(fullRes.runtime.embeddedCborMismatches).toBe(0);
+
+        // Adding an unused remapping shifts ALL 3 CBOR IPFS hashes (Grand + Mid + Leaf)
+        const partialRes = await verifyContract(
+            {
+                address,
+                contract: 'src/NestedFactories.sol:GrandFactory',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                cwd: tempDir,
+                optimizer: true,
+                optimizerRuns: 200,
+                remappings: ['@nested-extra/=lib/helpers/src/'],
+            },
+            { rpcClient: rpc }
+        );
+        expect(partialRes.verdict).toBe('PARTIAL_MATCH');
+        expect(partialRes.passed).toBe(true);
+        expect(partialRes.creation.embeddedCborCount).toBe(2);
+        expect(partialRes.creation.embeddedCborMismatches).toBe(2);
+        expect(partialRes.runtime.embeddedCborCount).toBe(2);
+        expect(partialRes.runtime.embeddedCborMismatches).toBe(2);
+    }, 60_000);
+
+    it('auto-detects and verifies transitive library-calls-library chains (UsesNestedLib -> OuterLib -> InnerLib)', async () => {
+        const address = getContractAddress({ from: DEPLOYER, nonce: 4n });
+        const linkedSettings = resolveCompilerSettings({
+            cwd: tempDir,
+            options: {
+                address,
+                contract: 'src/NestedLibraries.sol:UsesNestedLib',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                solcVersion: SOLC_VERSION,
+                libraries: [`src/NestedLibraries.sol:InnerLib:${INNER_LIB_ADDRESS}`, `src/NestedLibraries.sol:OuterLib:${OUTER_LIB_ADDRESS}`],
+            },
+            hasOnChainCode: false,
+        });
+
+        const compiled = await compileContract({
+            cwd: tempDir,
+            sourcePath: 'src/NestedLibraries.sol',
+            contractName: 'UsesNestedLib',
+            settings: linkedSettings,
+        });
+
+        const innerArt = compiled.allContracts!['src/NestedLibraries.sol']!['InnerLib']!;
+        const outerArt = compiled.allContracts!['src/NestedLibraries.sol']!['OuterLib']!;
+
+        const innerOnChain = bytesToHex(substituteLibrarySelfAddress(hexToBytes(innerArt.deployedBytecode), INNER_LIB_ADDRESS));
+        const outerOnChain = bytesToHex(substituteLibrarySelfAddress(hexToBytes(outerArt.deployedBytecode), OUTER_LIB_ADDRESS));
+
+        const makeNestedLibRpc = (innerCode: Hex): RpcClient => {
+            const baseRpc = makeMockRpc({
+                address,
+                nonce: 4n,
+                runtimeCode: compiled.deployedBytecode,
+                txInput: compiled.creationBytecode,
+            });
+            return {
+                ...baseRpc,
+                async getCode(addr, bn) {
+                    if (addr.toLowerCase() === INNER_LIB_ADDRESS.toLowerCase()) return innerCode;
+                    if (addr.toLowerCase() === OUTER_LIB_ADDRESS.toLowerCase()) return outerOnChain;
+                    return baseRpc.getCode(addr, bn);
+                },
+            };
+        };
+
+        // Zero --libraries flags: auto-detects OuterLib from UsesNestedLib, then InnerLib from OuterLib, and verifies both!
+        const res = await verifyContract(
+            {
+                address,
+                contract: 'src/NestedLibraries.sol:UsesNestedLib',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                cwd: tempDir,
+            },
+            { rpcClient: makeNestedLibRpc(innerOnChain) }
+        );
+        expect(res.verdict).toBe('FULL_MATCH');
+        expect(res.passed).toBe(true);
+        expect(res.linkedLibraries).toHaveLength(2);
+        expect(res.linkedLibraries.find((l) => l.name === 'OuterLib')).toMatchObject({
+            address: OUTER_LIB_ADDRESS,
+            source: 'auto-detected',
+            verified: true,
+            matchType: 'full',
+        });
+        expect(res.linkedLibraries.find((l) => l.name === 'InnerLib')).toMatchObject({
+            address: INNER_LIB_ADDRESS,
+            source: 'auto-detected',
+            verified: true,
+            matchType: 'full',
+        });
+
+        // Backdoored transitive InnerLib must fail verification!
+        const tampered = await verifyContract(
+            {
+                address,
+                contract: 'src/NestedLibraries.sol:UsesNestedLib',
+                rpcUrl: 'https://unused-mock-rpc.local',
+                cwd: tempDir,
+            },
+            { rpcClient: makeNestedLibRpc('0x60006000fd') }
+        );
+        expect(tampered.passed).toBe(false);
+        expect(tampered.linkedLibraries.find((l) => l.name === 'InnerLib')?.matchType).toBe('mismatch');
     }, 60_000);
 });

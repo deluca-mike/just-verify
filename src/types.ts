@@ -131,7 +131,7 @@ export interface ExtractedImmutable {
 
 export interface DeploymentInfo {
     found: boolean;
-    method: 'CREATE1' | 'CREATE2' | 'tx-hash' | 'not-create1' | 'history-unavailable' | 'unknown';
+    method: 'CREATE1' | 'CREATE2' | 'tx-hash' | 'unsupported-factory' | 'history-unavailable' | 'unknown';
     blockNumber?: bigint;
     blockTimestamp?: bigint;
     txHash?: Hex;
@@ -184,6 +184,7 @@ export interface CompiledContractOutput {
     creationLinkReferences: LinkReferences;
     deployedLinkReferences: LinkReferences;
     allContracts?: Record<string, Record<string, CompiledLibraryArtifact>>;
+    effectiveRemappings?: string[];
     metadataRaw?: string;
     asts: Record<string, unknown>;
     solcBinaryPath: string;

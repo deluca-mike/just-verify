@@ -99,7 +99,10 @@ just-verify 0x1234...abcd src/App.sol:App \
 
 ## Development
 
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for module layout, Solidity/EVM verification edge cases, and instructions for adding new public `CREATE`/`CREATE2` factory adapters.
+
 ```bash
+pnpm run format:check
 pnpm run typecheck
 pnpm run build
 pnpm test

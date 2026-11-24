@@ -319,6 +319,7 @@ export async function compileContract(params: CompileContractParams): Promise<Co
         creationLinkReferences: contractOutput.evm?.bytecode?.linkReferences ?? {},
         deployedLinkReferences: contractOutput.evm?.deployedBytecode?.linkReferences ?? {},
         allContracts,
+        effectiveRemappings: remappingStrings,
         metadataRaw: contractOutput.metadata,
         asts,
         solcBinaryPath,

@@ -272,7 +272,7 @@ export async function findDeploymentTransaction(client: RpcClient, params: FindD
 
         return {
             found: false,
-            method: 'not-create1',
+            method: 'unsupported-factory',
             blockNumber: receipt.blockNumber,
             blockTimestamp: header.timestamp,
             txHash: tx.hash,
@@ -521,7 +521,7 @@ export async function findDeploymentTransaction(client: RpcClient, params: FindD
 
     return {
         found: false,
-        method: 'not-create1',
+        method: 'unsupported-factory',
         blockNumber: deployBlock,
         blockTimestamp: block.timestamp,
         searchRange: { minBlock: searchMin, maxBlock: latestBlock, rpcCalls },

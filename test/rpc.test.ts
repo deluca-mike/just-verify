@@ -208,7 +208,7 @@ describe('RPC deployment discovery', () => {
         expect(info.reason).toMatch(/genesis block 0/);
     });
 
-    it('falls back cleanly with not-create1 when deployed by a custom factory', async () => {
+    it('falls back cleanly with unsupported-factory when deployed by a custom factory', async () => {
         const rpc = createMockRpc({
             latestBlock: 1000n,
             deployBlock: 420n,
@@ -221,7 +221,7 @@ describe('RPC deployment discovery', () => {
         });
 
         expect(info.found).toBe(false);
-        expect(info.method).toBe('not-create1');
+        expect(info.method).toBe('unsupported-factory');
         expect(info.blockNumber).toBe(420n);
         expect(info.reason).toMatch(/custom factory/);
     });
@@ -345,6 +345,6 @@ describe('RPC deployment discovery', () => {
             latestBlock: 200n,
         });
         expect(rejected.found).toBe(false);
-        expect(rejected.method).toBe('not-create1');
+        expect(rejected.method).toBe('unsupported-factory');
     });
 });

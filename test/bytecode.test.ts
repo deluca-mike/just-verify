@@ -92,4 +92,22 @@ describe('bytecode comparison', () => {
         expect(partialCr.check.embeddedCborMismatches).toBe(1);
         expect(partialCr.constructorArgsHex).toBe('0x00');
     });
+
+    it('handles back-to-back and multi-level nested factory CBOR metadata blocks', () => {
+        // GrandFactory -> MidFactory -> LeafContract where Leaf and Mid CBORs sit back-to-back right before GrandFactory's trailing CBOR
+        const localNested = `0x6080604052${CBOR_A}${CBOR_A}${CBOR_A}` as Hex;
+        const onChainDiff = `0x6080604052${CBOR_B}${CBOR_B}${CBOR_B}` as Hex;
+
+        const fullRt = compareRuntimeBytecode(localNested, localNested, {});
+        expect(fullRt.verified).toBe(true);
+        expect(fullRt.matchType).toBe('full');
+        expect(fullRt.embeddedCborCount).toBe(2);
+        expect(fullRt.embeddedCborMismatches).toBe(0);
+
+        const partialRt = compareRuntimeBytecode(localNested, onChainDiff, {});
+        expect(partialRt.verified).toBe(true);
+        expect(partialRt.matchType).toBe('partial');
+        expect(partialRt.embeddedCborCount).toBe(2);
+        expect(partialRt.embeddedCborMismatches).toBe(2);
+    });
 });

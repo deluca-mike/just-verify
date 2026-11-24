@@ -96,47 +96,114 @@ export async function verifyContract(options: VerifyOptions, deps: VerifyDepende
     const verifiedItems: string[] = [];
     const unverifiedItems: string[] = [];
 
-    // Auto-detect unlinked library addresses from on-chain bytecode (and tx.input for constructor-only
-    // libraries), then recompile once with the discovered library addresses linked.
+    // Sync any remappings that collectSoliditySources adjusted (e.g. doubled `src/src` downgrade)
+    // back onto compiler.remappings so the provenance report matches what solc actually received.
+    const syncEffectiveRemappings = (effective?: string[]) => {
+        if (!effective || effective.length !== compiler.remappings.length) return;
+        for (let i = 0; i < effective.length; i++) {
+            const entry = compiler.remappings[i];
+            if (entry && effective[i] && entry.mapping !== effective[i]) {
+                entry.mapping = effective[i]!;
+            }
+        }
+    };
+    syncEffectiveRemappings(compiled.effectiveRemappings);
+
+    // Auto-detect unlinked library addresses transitively (supporting library-calls-library chains up
+    // to MAX_LIBRARY_LINK_PASSES hops), recompiling with all discovered library addresses linked.
+    const MAX_LIBRARY_LINK_PASSES = 4;
     const consistencyByLibKey = new Map<string, boolean>();
+    const knownLibKeys = new Set<string>();
     for (const lib of compiler.libraries) {
-        consistencyByLibKey.set(`${lib.file}:${lib.name}`, true);
+        const key = `${lib.file}:${lib.name}`;
+        knownLibKeys.add(key);
+        consistencyByLibKey.set(key, true);
     }
+
+    const libCodeCache = new Map<string, `0x${string}`>();
+    const getCachedLibCode = async (libAddress: `0x${string}`): Promise<`0x${string}`> => {
+        const lower = libAddress.toLowerCase();
+        const cached = libCodeCache.get(lower);
+        if (cached !== undefined) return cached;
+        const code = await client.getCode(libAddress, latestBlock);
+        libCodeCache.set(lower, code);
+        return code;
+    };
 
     let unlinkedLibraries = dedupeUnlinkedLibraries(flattenLinkReferences(compiled.creationLinkReferences), flattenLinkReferences(compiled.deployedLinkReferences));
 
-    if (unlinkedLibraries.length > 0) {
-        const autoExtract = extractLinkedLibraryAddresses(
-            compiled.creationLinkReferences,
-            compiled.deployedLinkReferences,
-            onChainRuntimeHex,
-            deployment.found ? deployment.txInput : undefined
-        );
+    for (let pass = 0; pass < MAX_LIBRARY_LINK_PASSES; pass++) {
+        let addedAnyLibrary = false;
 
-        if (autoExtract.extracted.length > 0 && autoExtract.unresolved.length === 0) {
+        // 1. Extract unlinked libraries referenced directly by the target contract
+        if (unlinkedLibraries.length > 0) {
+            const autoExtract = extractLinkedLibraryAddresses(
+                compiled.creationLinkReferences,
+                compiled.deployedLinkReferences,
+                onChainRuntimeHex,
+                deployment.found ? deployment.txInput : undefined
+            );
+
             for (const lib of autoExtract.extracted) {
+                const key = `${lib.file}:${lib.name}`;
+                if (knownLibKeys.has(key)) continue;
+                knownLibKeys.add(key);
                 compiler.libraries.push({
                     file: lib.file,
                     name: lib.name,
                     address: lib.address,
                     source: 'auto-detected',
                 });
-                consistencyByLibKey.set(`${lib.file}:${lib.name}`, lib.consistentAcrossReferences);
+                consistencyByLibKey.set(key, lib.consistentAcrossReferences);
                 if (!lib.consistentAcrossReferences) {
-                    warnings.push(`Auto-detected library ${lib.file}:${lib.name} had differing addresses across its ${lib.occurrences} on-chain bytecode occurrences.`);
+                    warnings.push(`Auto-detected library ${key} had differing addresses across its ${lib.occurrences} on-chain bytecode occurrences.`);
                 }
+                addedAnyLibrary = true;
             }
-
-            // Recompile with all auto-detected libraries linked so creation, runtime, and CBOR metadata match
-            compiled = await compilerFn({
-                cwd,
-                sourcePath: contractTarget.sourcePath,
-                contractName: contractTarget.contractName,
-                settings: compiler,
-            });
-
-            unlinkedLibraries = dedupeUnlinkedLibraries(flattenLinkReferences(compiled.creationLinkReferences), flattenLinkReferences(compiled.deployedLinkReferences));
         }
+
+        // 2. Also inspect already-linked libraries for transitive unlinked library references
+        //    (e.g. Contract -> OuterLib -> InnerLib)
+        for (const lib of [...compiler.libraries]) {
+            const artifact = compiled.allContracts?.[lib.file]?.[lib.name];
+            if (!artifact) continue;
+            const nestedRefs = flattenLinkReferences(artifact.deployedLinkReferences);
+            if (nestedRefs.length === 0) continue;
+
+            const libOnChainCode = await getCachedLibCode(lib.address);
+            if (isEmptyCode(libOnChainCode)) continue;
+
+            const nestedExtract = extractLinkedLibraryAddresses({}, artifact.deployedLinkReferences, libOnChainCode);
+            for (const nested of nestedExtract.extracted) {
+                const key = `${nested.file}:${nested.name}`;
+                if (knownLibKeys.has(key)) continue;
+                knownLibKeys.add(key);
+                compiler.libraries.push({
+                    file: nested.file,
+                    name: nested.name,
+                    address: nested.address,
+                    source: 'auto-detected',
+                });
+                consistencyByLibKey.set(key, nested.consistentAcrossReferences);
+                if (!nested.consistentAcrossReferences) {
+                    warnings.push(`Auto-detected transitive library ${key} (via ${lib.name}) had differing addresses across its ${nested.occurrences} on-chain occurrences.`);
+                }
+                addedAnyLibrary = true;
+            }
+        }
+
+        if (!addedAnyLibrary) break;
+
+        // Recompile with newly discovered libraries linked so creation, runtime, and CBOR metadata match
+        compiled = await compilerFn({
+            cwd,
+            sourcePath: contractTarget.sourcePath,
+            contractName: contractTarget.contractName,
+            settings: compiler,
+        });
+        syncEffectiveRemappings(compiled.effectiveRemappings);
+
+        unlinkedLibraries = dedupeUnlinkedLibraries(flattenLinkReferences(compiled.creationLinkReferences), flattenLinkReferences(compiled.deployedLinkReferences));
     }
 
     const hasPlaceholders = unlinkedLibraries.length > 0 || hasUnlinkedLibraryPlaceholders(compiled.creationBytecode) || hasUnlinkedLibraryPlaceholders(compiled.deployedBytecode);
@@ -199,7 +266,7 @@ export async function verifyContract(options: VerifyOptions, deps: VerifyDepende
             const consistent = consistencyByLibKey.get(`${lib.file}:${lib.name}`) ?? true;
             const artifact = compiled.allContracts?.[lib.file]?.[lib.name];
 
-            const libOnChainCode = await client.getCode(lib.address, latestBlock);
+            const libOnChainCode = await getCachedLibCode(lib.address);
             if (isEmptyCode(libOnChainCode)) {
                 return {
                     file: lib.file,

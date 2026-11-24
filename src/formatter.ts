@@ -1,5 +1,5 @@
 import { styleText } from 'node:util';
-import type { BytecodeCheckResult, DecodedCborMetadata, TrackedSetting, VerificationResult, VerificationVerdict } from './types.ts';
+import type { BytecodeCheckResult, DecodedCborMetadata, TrackedSetting, VerificationResult, VerificationVerdict, VerifiedLinkedLibrary } from './types.ts';
 
 function formatSource<T>(setting: TrackedSetting<T>): string {
     return setting.detail ? `${setting.source} (${setting.detail})` : setting.source;
@@ -88,6 +88,39 @@ function compilerRows(result: VerificationResult): Array<[string, string, string
     return rows;
 }
 
+function formatFactorySuffix(deployment: VerificationResult['deployment']): string {
+    if (!deployment.factoryName) return '';
+    return ` (${deployment.factoryName}${deployment.factoryBytecodeVerified ? ' — bytecode verified' : ''})`;
+}
+
+function shouldShowCborComparison(result: VerificationResult): boolean {
+    return result.unlinkedLibraries.length === 0 && (!result.runtime.metadataMatches || (result.creation.verified && !result.creation.metadataMatches));
+}
+
+function getMismatchSections(result: VerificationResult): Array<{ kind: 'Creation' | 'Runtime'; check: BytecodeCheckResult }> {
+    const sections: Array<{ kind: 'Creation' | 'Runtime'; check: BytecodeCheckResult }> = [];
+    if (result.creation.mismatch) sections.push({ kind: 'Creation', check: result.creation });
+    if (result.runtime.mismatch) sections.push({ kind: 'Runtime', check: result.runtime });
+    return sections;
+}
+
+function describeLinkedLibraryStatus(matchType: VerifiedLinkedLibrary['matchType']): {
+    markdown: string;
+    terminalText: string;
+    terminalColor: 'green' | 'yellow' | 'red';
+} {
+    switch (matchType) {
+        case 'full':
+            return { markdown: '✅ FULL MATCH', terminalText: 'FULL MATCH', terminalColor: 'green' };
+        case 'partial':
+            return { markdown: '✅ PARTIAL MATCH (opcodes verified)', terminalText: 'PARTIAL MATCH', terminalColor: 'green' };
+        case 'unavailable':
+            return { markdown: '⚠️ NOT VERIFIED', terminalText: 'NOT VERIFIED', terminalColor: 'yellow' };
+        case 'mismatch':
+            return { markdown: '❌ MISMATCH', terminalText: 'MISMATCH', terminalColor: 'red' };
+    }
+}
+
 /**
  * Formats a verification report as clean GitHub-flavored Markdown suitable for pasting
  * directly into GitHub PR approval comments. Never includes the RPC URL.
@@ -121,8 +154,7 @@ export function formatMarkdownReport(result: VerificationResult): string {
         lines.push(`| **Deployer** | \`${result.deployment.deployer}\` |`);
     }
     if (result.deployment.factory) {
-        const label = result.deployment.factoryName ? ` (${result.deployment.factoryName}${result.deployment.factoryBytecodeVerified ? ' — bytecode verified' : ''})` : '';
-        lines.push(`| **Deploy Factory** | \`${result.deployment.factory}\`${label} |`);
+        lines.push(`| **Deploy Factory** | \`${result.deployment.factory}\`${formatFactorySuffix(result.deployment)} |`);
     }
     if (result.deployment.salt) {
         lines.push(`| **CREATE2 Salt** | \`${result.deployment.salt}\` |`);
@@ -168,7 +200,7 @@ export function formatMarkdownReport(result: VerificationResult): string {
     lines.push('');
 
     // CBOR metadata comparison when partial or mismatch
-    if (result.unlinkedLibraries.length === 0 && (!result.runtime.metadataMatches || (result.creation.verified && !result.creation.metadataMatches))) {
+    if (shouldShowCborComparison(result)) {
         lines.push('#### CBOR Metadata Comparison');
         if (result.verdict === 'PARTIAL_MATCH') {
             lines.push(
@@ -211,16 +243,9 @@ export function formatMarkdownReport(result: VerificationResult): string {
         lines.push('| Library | Address | Source | Runtime Bytecode |');
         lines.push('| --- | --- | --- | --- |');
         for (const lib of result.linkedLibraries) {
-            const status =
-                lib.matchType === 'full'
-                    ? '✅ FULL MATCH'
-                    : lib.matchType === 'partial'
-                      ? '✅ PARTIAL MATCH (opcodes verified)'
-                      : lib.matchType === 'unavailable'
-                        ? '⚠️ NOT VERIFIED'
-                        : '❌ MISMATCH';
+            const { markdown } = describeLinkedLibraryStatus(lib.matchType);
             const warn = lib.consistentAcrossReferences ? '' : ' ⚠️ (inconsistent offsets)';
-            lines.push(`| \`${lib.file}:${lib.name}\` | \`${lib.address}\` | ${lib.source} | ${status}${warn} |`);
+            lines.push(`| \`${lib.file}:${lib.name}\` | \`${lib.address}\` | ${lib.source} | ${markdown}${warn} |`);
         }
         lines.push('');
     }
@@ -238,28 +263,23 @@ export function formatMarkdownReport(result: VerificationResult): string {
     }
 
     // Mismatch diagnostics
-    const diagSections: Array<[string, BytecodeCheckResult]> = [
-        ['Creation', result.creation],
-        ['Runtime', result.runtime],
-    ];
-    for (const [kind, check] of diagSections) {
-        if (check.mismatch) {
-            lines.push(`#### ${kind} Bytecode Mismatch Diagnostics`);
-            lines.push(`- Executable length: local \`${check.mismatch.localByteLength}\` bytes vs on-chain \`${check.mismatch.onChainByteLength}\` bytes`);
-            if (check.mismatch.firstDiffByteOffset !== null) {
-                lines.push(`- First differing byte offset: \`${check.mismatch.firstDiffByteOffset}\``);
-                if (check.mismatch.localHexWindow) {
-                    lines.push(`- Local window: \`${check.mismatch.localHexWindow}\``);
-                }
-                if (check.mismatch.onChainHexWindow) {
-                    lines.push(`- On-chain window: \`${check.mismatch.onChainHexWindow}\``);
-                }
+    for (const { kind, check } of getMismatchSections(result)) {
+        const diag = check.mismatch!;
+        lines.push(`#### ${kind} Bytecode Mismatch Diagnostics`);
+        lines.push(`- Executable length: local \`${diag.localByteLength}\` bytes vs on-chain \`${diag.onChainByteLength}\` bytes`);
+        if (diag.firstDiffByteOffset !== null) {
+            lines.push(`- First differing byte offset: \`${diag.firstDiffByteOffset}\``);
+            if (diag.localHexWindow) {
+                lines.push(`- Local window: \`${diag.localHexWindow}\``);
             }
-            for (const hint of check.mismatch.hints) {
-                lines.push(`- Hint: ${hint}`);
+            if (diag.onChainHexWindow) {
+                lines.push(`- On-chain window: \`${diag.onChainHexWindow}\``);
             }
-            lines.push('');
         }
+        for (const hint of diag.hints) {
+            lines.push(`- Hint: ${hint}`);
+        }
+        lines.push('');
     }
 
     return lines.join('\n').trimEnd() + '\n';
@@ -305,8 +325,7 @@ export function formatTerminalReport(result: VerificationResult, useColor: boole
         lines.push(kv('Deployer:', result.deployment.deployer));
     }
     if (result.deployment.factory) {
-        const label = result.deployment.factoryName ? ` (${result.deployment.factoryName}${result.deployment.factoryBytecodeVerified ? ' — bytecode verified' : ''})` : '';
-        lines.push(kv('Deploy Factory:', `${result.deployment.factory}${label}`));
+        lines.push(kv('Deploy Factory:', `${result.deployment.factory}${formatFactorySuffix(result.deployment)}`));
     }
     if (result.deployment.salt) {
         lines.push(kv('CREATE2 Salt:', result.deployment.salt));
@@ -339,7 +358,7 @@ export function formatTerminalReport(result: VerificationResult, useColor: boole
     }
     lines.push('');
 
-    if (result.unlinkedLibraries.length === 0 && (!result.runtime.metadataMatches || (result.creation.verified && !result.creation.metadataMatches))) {
+    if (shouldShowCborComparison(result)) {
         lines.push(c('bold', 'CBOR Metadata'));
         if (result.verdict === 'PARTIAL_MATCH') {
             lines.push(c('dim', '  Note: 100% of executable creation & runtime opcodes match; only non-executing CBOR metadata hash(es) differ.'));
@@ -374,15 +393,8 @@ export function formatTerminalReport(result: VerificationResult, useColor: boole
     if (result.linkedLibraries.length > 0) {
         lines.push(c('bold', 'Linked Libraries'));
         for (const lib of result.linkedLibraries) {
-            const status =
-                lib.matchType === 'full'
-                    ? c('green', 'FULL MATCH')
-                    : lib.matchType === 'partial'
-                      ? c('green', 'PARTIAL MATCH')
-                      : lib.matchType === 'unavailable'
-                        ? c('yellow', 'NOT VERIFIED')
-                        : c('red', 'MISMATCH');
-            lines.push(`  ${lib.file}:${lib.name} -> ${lib.address} ${c('dim', `[${lib.source}]`)} ${status}`);
+            const { terminalText, terminalColor } = describeLinkedLibraryStatus(lib.matchType);
+            lines.push(`  ${lib.file}:${lib.name} -> ${lib.address} ${c('dim', `[${lib.source}]`)} ${c(terminalColor, terminalText)}`);
         }
         lines.push('');
     }
@@ -396,27 +408,23 @@ export function formatTerminalReport(result: VerificationResult, useColor: boole
         lines.push('');
     }
 
-    for (const [kind, check] of [
-        ['Creation', result.creation],
-        ['Runtime', result.runtime],
-    ] as const) {
-        if (check.mismatch) {
-            lines.push(c(['bold', 'red'], `${kind} Bytecode Mismatch Diagnostics`));
-            lines.push(`  Executable length: local ${check.mismatch.localByteLength} bytes vs on-chain ${check.mismatch.onChainByteLength} bytes`);
-            if (check.mismatch.firstDiffByteOffset !== null) {
-                lines.push(`  First diff offset: byte ${check.mismatch.firstDiffByteOffset}`);
-                if (check.mismatch.localHexWindow) {
-                    lines.push(`  Local:    ${check.mismatch.localHexWindow}`);
-                }
-                if (check.mismatch.onChainHexWindow) {
-                    lines.push(`  On-chain: ${check.mismatch.onChainHexWindow}`);
-                }
+    for (const { kind, check } of getMismatchSections(result)) {
+        const diag = check.mismatch!;
+        lines.push(c(['bold', 'red'], `${kind} Bytecode Mismatch Diagnostics`));
+        lines.push(`  Executable length: local ${diag.localByteLength} bytes vs on-chain ${diag.onChainByteLength} bytes`);
+        if (diag.firstDiffByteOffset !== null) {
+            lines.push(`  First diff offset: byte ${diag.firstDiffByteOffset}`);
+            if (diag.localHexWindow) {
+                lines.push(`  Local:    ${diag.localHexWindow}`);
             }
-            for (const hint of check.mismatch.hints) {
-                lines.push(`  Hint: ${hint}`);
+            if (diag.onChainHexWindow) {
+                lines.push(`  On-chain: ${diag.onChainHexWindow}`);
             }
-            lines.push('');
         }
+        for (const hint of diag.hints) {
+            lines.push(`  Hint: ${hint}`);
+        }
+        lines.push('');
     }
 
     return lines.join('\n').trimEnd() + '\n';
