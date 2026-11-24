@@ -1,0 +1,430 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  bytesToHex,
+  encodeAbiParameters,
+  getContractAddress,
+  hexToBytes,
+  type Address,
+  type Hex,
+} from 'viem';
+import { resolveCompilerSettings } from '../src/config.ts';
+import { compileContract } from '../src/solc.ts';
+import type { RpcClient } from '../src/rpc.ts';
+import { verifyContract } from '../src/verifier.ts';
+
+const SOLC_VERSION = '0.8.28';
+const DEPLOYER = '0x1111111111111111111111111111111111111111' as Address;
+const ADMIN = '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B' as Address;
+const LIB_ADDRESS = '0x9999999999999999999999999999999999999999' as Address;
+const CAP = 1_000_000n;
+const DEPLOY_TX_HASH = `0x${'ef'.repeat(32)}` as Hex;
+
+let tempDir: string;
+
+function patchImmutablesInRuntime(
+  deployedBytecode: Hex,
+  immutableReferences: Record<string, Array<{ start: number; length: number }>>,
+  asts: Record<string, unknown>,
+  valuesByName: Record<string, Hex>,
+): Hex {
+  const bytes = new Uint8Array(hexToBytes(deployedBytecode));
+
+  // Map AST ID -> variable name
+  const idToName = new Map<string, string>();
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if (rec.nodeType === 'VariableDeclaration' && rec.id !== undefined && typeof rec.name === 'string') {
+      idToName.set(String(rec.id), rec.name);
+    }
+    Object.values(rec).forEach(walk);
+  };
+  Object.values(asts).forEach(walk);
+
+  for (const [astId, ranges] of Object.entries(immutableReferences)) {
+    const name = idToName.get(astId);
+    const valHex = name ? valuesByName[name] : undefined;
+    if (!valHex) continue;
+    const valBytes = hexToBytes(valHex);
+    for (const range of ranges) {
+      bytes.set(valBytes.subarray(0, range.length), range.start);
+    }
+  }
+  return bytesToHex(bytes);
+}
+
+function makeMockRpc(params: {
+  address: Address;
+  nonce: bigint;
+  runtimeCode: Hex;
+  txInput: Hex;
+  isCreate1?: boolean;
+}): RpcClient {
+  const deployBlock = 50n;
+  const latestBlock = 100n;
+  const isCreate1 = params.isCreate1 ?? true;
+
+  return {
+    async getChainId() {
+      return 1;
+    },
+    async getBlockNumber() {
+      return latestBlock;
+    },
+    async getCode(address, blockNumber) {
+      const bn = blockNumber ?? latestBlock;
+      if (address.toLowerCase() === params.address.toLowerCase() && bn >= deployBlock) {
+        return params.runtimeCode;
+      }
+      return '0x';
+    },
+    async getBlockHeader(blockNumber) {
+      return { number: blockNumber, timestamp: 1_700_000_000n + blockNumber * 12n };
+    },
+    async getBlockWithTransactions(blockNumber) {
+      return {
+        number: blockNumber,
+        timestamp: 1_700_000_000n + blockNumber * 12n,
+        transactions:
+          blockNumber === deployBlock && isCreate1
+            ? [
+                {
+                  hash: DEPLOY_TX_HASH,
+                  blockNumber,
+                  from: DEPLOYER,
+                  to: null,
+                  nonce: Number(params.nonce),
+                  input: params.txInput,
+                },
+              ]
+            : [],
+      };
+    },
+    async getTransaction(hash) {
+      if (hash === DEPLOY_TX_HASH && isCreate1) {
+        return {
+          hash: DEPLOY_TX_HASH,
+          blockNumber: deployBlock,
+          from: DEPLOYER,
+          to: null,
+          nonce: Number(params.nonce),
+          input: params.txInput,
+        };
+      }
+      return null;
+    },
+    async getTransactionReceipt(hash) {
+      if (hash === DEPLOY_TX_HASH && isCreate1) {
+        return {
+          contractAddress: params.address,
+          blockNumber: deployBlock,
+          status: 'success',
+        };
+      }
+      return null;
+    },
+  };
+}
+
+beforeAll(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'just-verify-e2e-'));
+  mkdirSync(join(tempDir, 'src'), { recursive: true });
+  mkdirSync(join(tempDir, 'lib', 'helpers', 'src'), { recursive: true });
+
+  writeFileSync(join(tempDir, 'remappings.txt'), '@helpers/=lib/helpers/src/\n');
+
+  writeFileSync(
+    join(tempDir, 'lib', 'helpers', 'src', 'Owned.sol'),
+    `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+abstract contract Owned {
+    address public immutable OWNER;
+    constructor(address _owner) {
+        OWNER = _owner;
+    }
+}
+`,
+  );
+
+  writeFileSync(
+    join(tempDir, 'src', 'RegistryVault.sol'),
+    `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Owned} from "@helpers/Owned.sol";
+
+contract RegistryVault is Owned {
+    uint256 public immutable MAX_CAP;
+    string public label;
+
+    constructor(address _owner, uint256 _maxCap, string memory _label) Owned(_owner) {
+        MAX_CAP = _maxCap;
+        label = _label;
+    }
+
+    function check(uint256 x) external view returns (bool) {
+        return x <= MAX_CAP && msg.sender == OWNER;
+    }
+}
+`,
+  );
+
+  writeFileSync(
+    join(tempDir, 'src', 'ExternalMath.sol'),
+    `// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+library ExternalMath {
+    function add(uint256 a, uint256 b) external pure returns (uint256) {
+        return a + b;
+    }
+}
+
+contract UsesLibrary {
+    function compute(uint256 a, uint256 b) external pure returns (uint256) {
+        return ExternalMath.add(a, b);
+    }
+}
+`,
+  );
+});
+
+afterAll(() => {
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('end-to-end real solc verification', () => {
+  it(
+    'verifies FULL_MATCH with immutables, constructor args, remappings, and CBOR solc auto-detection',
+    async () => {
+      const address = getContractAddress({ from: DEPLOYER, nonce: 1n });
+      const baseSettings = resolveCompilerSettings({
+        cwd: tempDir,
+        options: {
+          address,
+          contract: 'RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          solcVersion: SOLC_VERSION,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+        },
+        hasOnChainCode: false,
+      });
+
+      const compiled = await compileContract({
+        cwd: tempDir,
+        sourcePath: 'src/RegistryVault.sol',
+        contractName: 'RegistryVault',
+        settings: baseSettings,
+      });
+
+      const runtimeOnChain = patchImmutablesInRuntime(
+        compiled.deployedBytecode,
+        compiled.immutableReferences,
+        compiled.asts,
+        {
+          OWNER: encodeAbiParameters([{ type: 'address' }], [ADMIN]),
+          MAX_CAP: encodeAbiParameters([{ type: 'uint256' }], [CAP]),
+        },
+      );
+
+      const encodedCtor = encodeAbiParameters(
+        [{ type: 'address' }, { type: 'uint256' }, { type: 'string' }],
+        [ADMIN, CAP, 'MainnetRegistry'],
+      );
+      const txInput = `${compiled.creationBytecode}${encodedCtor.slice(2)}` as Hex;
+      const rpc = makeMockRpc({ address, nonce: 1n, runtimeCode: runtimeOnChain, txInput });
+
+      // Notice: we DO NOT pass --solc-version; it must be auto-detected from on-chain CBOR!
+      const result = await verifyContract(
+        {
+          address,
+          contract: 'RegistryVault', // bare name lookup in ./src
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+          constructorArgs: JSON.stringify([ADMIN, CAP.toString(), 'MainnetRegistry']),
+        },
+        { rpcClient: rpc },
+      );
+
+      expect(result.verdict).toBe('FULL_MATCH');
+      expect(result.passed).toBe(true);
+      expect(result.compiler.solcVersion).toEqual({
+        value: SOLC_VERSION,
+        source: 'on-chain CBOR',
+      });
+      expect(result.constructorArgs.decoded).toHaveLength(3);
+      expect(result.constructorArgs.assertion?.matched).toBe(true);
+      expect(result.immutables.find((i) => i.name === 'OWNER')?.formatted).toBe(ADMIN);
+      expect(result.immutables.find((i) => i.name === 'MAX_CAP')?.formatted).toBe('1000000');
+
+      // Partial match: pass an extra unused remapping -> identical opcodes, different IPFS metadata hash
+      const partialRes = await verifyContract(
+        {
+          address,
+          contract: 'RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+          remappings: ['@extra/=lib/helpers/src/'],
+        },
+        { rpcClient: rpc },
+      );
+      expect(partialRes.verdict).toBe('PARTIAL_MATCH');
+      expect(partialRes.passed).toBe(true);
+      expect(partialRes.creation.metadataMatches).toBe(false);
+      expect(partialRes.runtime.metadataMatches).toBe(false);
+
+      // Strict mode fails on PARTIAL_MATCH
+      const strictPartial = await verifyContract(
+        {
+          address,
+          contract: 'RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+          remappings: ['@extra/=lib/helpers/src/'],
+          strict: true,
+        },
+        { rpcClient: rpc },
+      );
+      expect(strictPartial.verdict).toBe('PARTIAL_MATCH');
+      expect(strictPartial.passed).toBe(false);
+
+      // Non-CREATE1 factory fallback -> RUNTIME_ONLY_FULL_MATCH
+      const factoryRpc = makeMockRpc({
+        address,
+        nonce: 1n,
+        runtimeCode: runtimeOnChain,
+        txInput,
+        isCreate1: false,
+      });
+      const factoryResult = await verifyContract(
+        {
+          address,
+          contract: 'src/RegistryVault.sol:RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+        },
+        { rpcClient: factoryRpc },
+      );
+      expect(factoryResult.verdict).toBe('RUNTIME_ONLY_FULL_MATCH');
+      expect(factoryResult.passed).toBe(true);
+      expect(factoryResult.unverifiedItems.some((s) => s.includes('Creation bytecode'))).toBe(true);
+
+      // Strict mode fails on RUNTIME_ONLY_FULL_MATCH
+      const strictFactory = await verifyContract(
+        {
+          address,
+          contract: 'src/RegistryVault.sol:RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+          strict: true,
+        },
+        { rpcClient: factoryRpc },
+      );
+      expect(strictFactory.passed).toBe(false);
+
+      // Wrong --constructor-args assertion fails
+      const wrongArgs = await verifyContract(
+        {
+          address,
+          contract: 'RegistryVault',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          optimizer: true,
+          optimizerRuns: 200,
+          evmVersion: 'cancun',
+          constructorArgs: JSON.stringify([ADMIN, '999', 'MainnetRegistry']),
+        },
+        { rpcClient: rpc },
+      );
+      expect(wrongArgs.verdict).toBe('FULL_MATCH');
+      expect(wrongArgs.passed).toBe(false);
+    },
+    60_000,
+  );
+
+  it(
+    'reports unlinked libraries cleanly and succeeds when --libraries is supplied',
+    async () => {
+      const address = getContractAddress({ from: DEPLOYER, nonce: 2n });
+      const linkedSettings = resolveCompilerSettings({
+        cwd: tempDir,
+        options: {
+          address,
+          contract: 'src/ExternalMath.sol:UsesLibrary',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          solcVersion: SOLC_VERSION,
+          libraries: [`src/ExternalMath.sol:ExternalMath:${LIB_ADDRESS}`],
+        },
+        hasOnChainCode: false,
+      });
+
+      const compiled = await compileContract({
+        cwd: tempDir,
+        sourcePath: 'src/ExternalMath.sol',
+        contractName: 'UsesLibrary',
+        settings: linkedSettings,
+      });
+
+      const rpc = makeMockRpc({
+        address,
+        nonce: 2n,
+        runtimeCode: compiled.deployedBytecode,
+        txInput: compiled.creationBytecode,
+      });
+
+      // Without --libraries -> clean MISMATCH pointing to exact --libraries flag
+      const unlinkedRes = await verifyContract(
+        {
+          address,
+          contract: 'src/ExternalMath.sol:UsesLibrary',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+        },
+        { rpcClient: rpc },
+      );
+      expect(unlinkedRes.passed).toBe(false);
+      expect(unlinkedRes.unlinkedLibraries).toHaveLength(1);
+      expect(unlinkedRes.warnings[0]).toContain('--libraries src/ExternalMath.sol:ExternalMath:');
+
+      // With --libraries -> FULL_MATCH
+      const linkedRes = await verifyContract(
+        {
+          address,
+          contract: 'src/ExternalMath.sol:UsesLibrary',
+          rpcUrl: 'https://unused-mock-rpc.local',
+          cwd: tempDir,
+          libraries: [`src/ExternalMath.sol:ExternalMath:${LIB_ADDRESS}`],
+        },
+        { rpcClient: rpc },
+      );
+      expect(linkedRes.verdict).toBe('FULL_MATCH');
+      expect(linkedRes.passed).toBe(true);
+    },
+    60_000,
+  );
+});

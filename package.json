@@ -1,0 +1,35 @@
+{
+  "name": "just-verify",
+  "version": "0.1.0",
+  "description": "Verify Ethereum smart contract bytecode locally against an archive RPC node without block explorers or API keys",
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "bin": {
+    "just-verify": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "dev": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "commander": "^14.0.0",
+    "smol-toml": "^1.6.0",
+    "viem": "^2.45.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}
