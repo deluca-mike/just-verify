@@ -11,10 +11,10 @@ Designed for strict address-registry workflows where verification reports are pa
 - **Direct native `solc --standard-json` compilation**: Reuses local `~/.svm` / `svm` caches or automatically downloads & SHA-256-verifies native `solc` binaries from `binaries.soliditylang.org`.
 - **On-chain CBOR metadata auto-detection**: Decodes `solc` version, `cbor_metadata`, and `bytecode_hash` (`ipfs` / `bzzr1` / `none`) directly from on-chain runtime bytecode, relying as little as possible on local config files.
 - **Full & Partial match verification**:
-  - Verifies **creation bytecode** against `tx.input` and slices/decodes trailing constructor arguments via the compiled ABI.
-  - Verifies **runtime bytecode** against `eth_getCode`, masking `immutableReferences` and extracting named immutable values via AST + ABI decoding (also handles Solidity library `PUSH20` self-address guards).
-  - **Auto-detects & verifies linked libraries**: Extracts deployed 20-byte library addresses from on-chain bytecode via `solc`'s `linkReferences`, recompiles with those libraries linked, and verifies each linked library's own deployed bytecode on-chain in parallel (failing if any linked library is missing or mismatched).
-  - Gracefully falls back to **runtime-only verification** if deployed via a custom factory or pruned node, explicitly reporting what could not be verified.
+    - Verifies **creation bytecode** against `tx.input` and slices/decodes trailing constructor arguments via the compiled ABI.
+    - Verifies **runtime bytecode** against `eth_getCode`, masking `immutableReferences` and extracting named immutable values via AST + ABI decoding (also handles Solidity library `PUSH20` self-address guards).
+    - **Auto-detects & verifies linked libraries**: Extracts deployed 20-byte library addresses from on-chain bytecode via `solc`'s `linkReferences`, recompiles with those libraries linked, and verifies each linked library's own deployed bytecode on-chain in parallel (failing if any linked library is missing or mismatched).
+    - Gracefully falls back to **runtime-only verification** if deployed via a custom factory or pruned node, explicitly reporting what could not be verified.
 - **PR-ready audit reports**: Pretty terminal output, `--markdown` (clean GitHub PR approval comment with git commit/dirty status and compiler provenance table), and `--json`. **Never prints the RPC URL.**
 
 ## Requirements
@@ -73,29 +73,29 @@ just-verify 0x1234...abcd src/App.sol:App \
 
 ## Options
 
-| Flag | Description |
-| --- | --- |
-| `--rpc-url <url>` | Archive RPC endpoint (fallback: `ETH_RPC_URL` / `RPC_URL`) |
-| `--min-block <n>` | Soft lower-bound block hint (automatically expands backward if deployed earlier) |
-| `--within-days <n>` | Soft lookback hint in days (automatically expands backward if deployed earlier; alias: `--withinDays`) |
-| `--tx-hash <0x...>` | Skip block search and inspect a specific deployment transaction |
-| `--solc-version <ver>` | Override `solc` version (default priority: flag > on-chain CBOR > `foundry.toml` > `pragma`) |
-| `--optimizer` / `--no-optimizer` | Enable or disable optimizer |
-| `--optimizer-runs <n>` | Optimizer runs (implies `--optimizer`) |
-| `--via-ir` / `--no-via-ir` | Enable or disable IR compilation pipeline |
-| `--evm-version <ver>` | Target EVM version (`cancun`, `shanghai`, `paris`, `london`, etc.) |
-| `--bytecode-hash <mode>` | Metadata hash mode: `ipfs`, `bzzr1`, or `none` |
-| `--cbor-metadata` / `--no-cbor-metadata` | Toggle CBOR metadata emission |
-| `--profile <name>` | Foundry profile to read fallback settings from (`foundry.toml`) |
-| `--remappings <r>` | Repeatable Solidity remapping (overrides `remappings.txt` / `foundry.toml` / auto-detected `lib/`) |
-| `--remappings-file <path>` | Load exact newline-delimited remappings from a file (replaces `foundry.toml` / `remappings.txt` / auto-detected remappings) |
-| `--no-auto-remappings` | Disable auto-detecting remappings from `lib/` and `node_modules/` |
-| `--libraries <file:Name:0xAddr>` | Repeatable linked library specification |
-| `--constructor-args <hex\|json>` | Assert on-chain constructor arguments match expected values |
-| `--strict` | Require `FULL_MATCH` (exit 1 on partial or runtime-only match) |
-| `--markdown` | Render clean GitHub-flavored Markdown (no ANSI codes) |
-| `--json` | Render machine-readable JSON |
-| `--cwd <dir>` | Working directory containing Solidity sources |
+| Flag                                     | Description                                                                                                                 |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--rpc-url <url>`                        | Archive RPC endpoint (fallback: `ETH_RPC_URL` / `RPC_URL`)                                                                  |
+| `--min-block <n>`                        | Soft lower-bound block hint (automatically expands backward if deployed earlier)                                            |
+| `--within-days <n>`                      | Soft lookback hint in days (automatically expands backward if deployed earlier; alias: `--withinDays`)                      |
+| `--tx-hash <0x...>`                      | Skip block search and inspect a specific deployment transaction                                                             |
+| `--solc-version <ver>`                   | Override `solc` version (default priority: flag > on-chain CBOR > `foundry.toml` > `pragma`)                                |
+| `--optimizer` / `--no-optimizer`         | Enable or disable optimizer                                                                                                 |
+| `--optimizer-runs <n>`                   | Optimizer runs (implies `--optimizer`)                                                                                      |
+| `--via-ir` / `--no-via-ir`               | Enable or disable IR compilation pipeline                                                                                   |
+| `--evm-version <ver>`                    | Target EVM version (`cancun`, `shanghai`, `paris`, `london`, etc.)                                                          |
+| `--bytecode-hash <mode>`                 | Metadata hash mode: `ipfs`, `bzzr1`, or `none`                                                                              |
+| `--cbor-metadata` / `--no-cbor-metadata` | Toggle CBOR metadata emission                                                                                               |
+| `--profile <name>`                       | Foundry profile to read fallback settings from (`foundry.toml`)                                                             |
+| `--remappings <r>`                       | Repeatable Solidity remapping (overrides `remappings.txt` / `foundry.toml` / auto-detected `lib/`)                          |
+| `--remappings-file <path>`               | Load exact newline-delimited remappings from a file (replaces `foundry.toml` / `remappings.txt` / auto-detected remappings) |
+| `--no-auto-remappings`                   | Disable auto-detecting remappings from `lib/` and `node_modules/`                                                           |
+| `--libraries <file:Name:0xAddr>`         | Repeatable linked library specification                                                                                     |
+| `--constructor-args <hex\|json>`         | Assert on-chain constructor arguments match expected values                                                                 |
+| `--strict`                               | Require `FULL_MATCH` (exit 1 on partial or runtime-only match)                                                              |
+| `--markdown`                             | Render clean GitHub-flavored Markdown (no ANSI codes)                                                                       |
+| `--json`                                 | Render machine-readable JSON                                                                                                |
+| `--cwd <dir>`                            | Working directory containing Solidity sources                                                                               |
 
 ## Development
 
