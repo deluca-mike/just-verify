@@ -19,26 +19,38 @@ Designed for strict address-registry workflows where verification reports are pa
 
 ## Requirements
 
-- Node.js `>=26.0.0` (`.nvmrc` included)
-- `pnpm`
+- Node.js `>=22.0.0` (Node `24+` / `26` recommended for development; `.nvmrc` included)
 - An archive RPC node URL (`--rpc-url` or `ETH_RPC_URL` / `RPC_URL`)
+- Supported platforms for automatic `solc` binary download: macOS (`x64`/`arm64`), Linux (`x64`), and Windows (`x64` for standalone `.exe` releases; otherwise install `solc` on `PATH` or via `svm`)
 
-## Installation & Build
+## Installation
+
+### Global CLI (recommended)
+
+```bash
+npm install -g just-verify
+# or with pnpm:
+pnpm add -g just-verify
+```
+
+### Zero-install via `npx` / `pnpm dlx`
+
+```bash
+npx just-verify <address> <contract> --rpc-url <ARCHIVE_RPC_URL>
+```
+
+### From Source (Development)
 
 ```bash
 nvm use
 pnpm install
 pnpm run build
-
-# Install globally so `just-verify` is available on PATH (pnpm v12+):
-# (If pnpm reports global bin dir is not in PATH, run `pnpm setup` once first)
-pnpm add -g link:.
 ```
 
-During development under Node 26 you can also run directly without building:
+During development under Node `>=24` (or `22.18+`) you can also run directly without building:
 
 ```bash
-node src/cli.ts --help
+node src/bin.ts --help
 ```
 
 ## Usage
@@ -107,3 +119,7 @@ pnpm run typecheck
 pnpm run build
 pnpm test
 ```
+
+## License
+
+[MIT](./LICENSE)

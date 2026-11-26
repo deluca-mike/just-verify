@@ -1,9 +1,16 @@
-#!/usr/bin/env node
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { isAddress, type Address, type Hex } from 'viem';
 import { formatJsonReport, formatMarkdownReport, formatTerminalReport } from './formatter.ts';
 import type { BytecodeHashMode, VerifyOptions } from './types.ts';
 import { verifyContract } from './verifier.ts';
+
+function readPackageVersion(): string {
+    const pkgPath = new URL('../package.json', import.meta.url);
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+}
 
 function collectRepeatable(value: string, previous: string[]): string[] {
     return [...previous, value];
@@ -88,7 +95,7 @@ export function buildProgram(): Command {
     program
         .name('just-verify')
         .description('Verify Ethereum smart contract bytecode locally against an archive RPC node — no block explorers or API keys required.')
-        .version('0.1.0')
+        .version(readPackageVersion())
         .argument('[arg1]', 'Target contract address (0x...) or contract name/path')
         .argument('[arg2]', 'Contract name (MyToken), file:Name (src/MyToken.sol:MyToken), or address')
         .option('--address <address>', 'Target deployed contract address (alternative to positional)')
@@ -211,15 +218,16 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
     return result.passed ? 0 : 1;
 }
 
-const isMain =
-    process.argv[1] !== undefined &&
-    (process.argv[1].endsWith('/cli.js') ||
-        process.argv[1].endsWith('/cli.ts') ||
-        process.argv[1].endsWith('\\cli.js') ||
-        process.argv[1].endsWith('\\cli.ts') ||
-        process.argv[1].endsWith('/just-verify'));
+function isDirectCliInvocation(): boolean {
+    if (!process.argv[1]) return false;
+    try {
+        return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+        return false;
+    }
+}
 
-if (isMain) {
+if (isDirectCliInvocation()) {
     runCli().then(
         (code) => {
             process.exitCode = code;

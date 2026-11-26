@@ -1,0 +1,64 @@
+name: Release to npm
+
+on:
+    push:
+        tags:
+            - 'v*'
+
+permissions:
+    contents: read
+    id-token: write
+
+jobs:
+    publish:
+        name: Build, test, and publish
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+
+            - name: Setup Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: pnpm
+
+            - name: Verify git tag matches package.json version
+              shell: bash
+              run: |
+                  PKG_VERSION="$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version)")"
+                  EXPECTED_TAG="v${PKG_VERSION}"
+                  if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+                    echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${EXPECTED_TAG}"
+                    exit 1
+                  fi
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Check formatting
+              run: pnpm run format:check
+
+            - name: Typecheck
+              run: pnpm run typecheck
+
+            - name: Build
+              run: pnpm run build
+
+            - name: Run tests
+              run: pnpm test
+
+            - name: Publish to npm with provenance
+              shell: bash
+              env:
+                  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+              run: |
+                  if [ -n "${NPM_TOKEN:-}" ]; then
+                    printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
+                  fi
+                  npm publish --provenance --access public

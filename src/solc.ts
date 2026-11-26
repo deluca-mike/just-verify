@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir, platform } from 'node:os';
+import { arch, homedir, platform } from 'node:os';
 import { join } from 'node:path';
 import type { Abi, Hex } from 'viem';
 import { normalizeHex } from './bytecode.ts';
@@ -21,10 +21,17 @@ interface SolcListJson {
 
 function getSolcPlatformKey(): string {
     const p = platform();
-    if (p === 'darwin') return 'macosx-amd64';
-    if (p === 'linux') return 'linux-amd64';
-    if (p === 'win32') return 'windows-amd64';
-    throw new Error(`Unsupported platform for native solc binary downloads: ${p}`);
+    const a = arch();
+    if (p === 'darwin' && (a === 'x64' || a === 'arm64')) {
+        return 'macosx-amd64';
+    }
+    if (p === 'linux' && a === 'x64') {
+        return 'linux-amd64';
+    }
+    if (p === 'win32' && a === 'x64') {
+        return 'windows-amd64';
+    }
+    throw new Error(`Automatic solc binary download is not supported on ${p}/${a}. Install the matching solc version on PATH or via svm (~/.svm).`);
 }
 
 function getCandidateCachePaths(version: string): string[] {
@@ -108,6 +115,11 @@ export async function ensureSolcBinary(version: string): Promise<string> {
     const filename = listJson.releases[cleanVersion];
     if (!filename) {
         throw new Error(`Solc version ${cleanVersion} is not available in ${baseUrl}/list.json`);
+    }
+    if (filename.toLowerCase().endsWith('.zip')) {
+        throw new Error(
+            `Solc ${cleanVersion} on ${platformKey} is distributed as a .zip archive (${filename}), which automatic download does not extract. Install solc ${cleanVersion} via svm (~/.svm) or on PATH.`
+        );
     }
 
     const buildEntry = listJson.builds.find((b) => b.path === filename);

@@ -4,6 +4,7 @@ This document explains how `just-verify` works under the hood and captures subtl
 
 ## Module Overview
 
+- `src/bin.ts` — Executable npm binary entrypoint (`#!/usr/bin/env node`) delegating to `runCli()`.
 - `src/cli.ts` — CLI parser (`commander`), positional `<address>`/`<contract>` order-independent resolution, exit code handling.
 - `src/verifier.ts` — End-to-end verification orchestrator (RPC fetch → CBOR inference → compile → transitive library auto-link & verification → creation/runtime comparison → verdict & coverage assembly).
 - `src/rpc.ts` — `viem` RPC wrapper and deployment transaction discovery (recent-first `4×` galloping `eth_getCode` search, EOA `CREATE1`, and verified public factory `CREATE2`).
@@ -15,7 +16,7 @@ This document explains how `just-verify` works under the hood and captures subtl
 - `src/solc.ts` — Native `solc` binary resolution (`~/.cache/just-verify/solc`, Foundry `svm` caches, `PATH`, or SHA-256-verified download from `binaries.soliditylang.org`) and `--standard-json` execution.
 - `src/decode.ts` — ABI constructor argument decoding (`--constructor-args` assertion) and AST + ABI immutable value extraction.
 - `src/git.ts` — Local git commit, branch, and working-tree cleanliness inspection for PR audit provenance.
-- `src/formatter.ts` — Terminal (Node 26 `util.styleText`), GitHub PR Markdown (`--markdown`), and JSON (`--json`) renderers. `VerificationResult` intentionally never stores `rpcUrl`, making RPC API key leakage impossible across all formatters.
+- `src/formatter.ts` — Terminal (`node:util` `styleText`), GitHub PR Markdown (`--markdown`), and JSON (`--json`) renderers. `VerificationResult` intentionally never stores `rpcUrl`, making RPC API key leakage impossible across all formatters.
 
 ---
 
