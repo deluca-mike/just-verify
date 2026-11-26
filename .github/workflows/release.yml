@@ -53,12 +53,5 @@ jobs:
             - name: Run tests
               run: pnpm test
 
-            - name: Publish to npm with provenance
-              shell: bash
-              env:
-                  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-              run: |
-                  if [ -n "${NPM_TOKEN:-}" ]; then
-                    printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
-                  fi
-                  npm publish --provenance --access public
+            - name: Stage release on npm with provenance
+              run: npm stage publish --provenance --access public
