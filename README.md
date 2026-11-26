@@ -1,5 +1,7 @@
 # just-verify
 
+[![npm version](https://img.shields.io/npm/v/just-verify)](https://www.npmjs.com/package/just-verify)
+
 Verify Ethereum smart contract bytecode locally against an archive RPC node — **zero block explorers, zero API keys, zero `forge` dependency**.
 
 Designed for strict address-registry workflows where verification reports are pasted into GitHub PR approvals with complete compiler provenance and transparent coverage of what was (and wasn't) verified.
